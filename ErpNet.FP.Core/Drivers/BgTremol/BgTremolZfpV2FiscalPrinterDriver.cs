@@ -3,6 +3,7 @@ namespace ErpNet.FP.Core.Drivers.BgTremol
 {
     using System;
     using System.Collections.Generic;
+    using System.Linq;
     using ErpNet.FP.Core.Configuration;
     using Serilog;
 
@@ -19,14 +20,23 @@ namespace ErpNet.FP.Core.Drivers.BgTremol
             IDictionary<string, string>? options = null)
         {
             var fiscalPrinter = new BgTremolZfpV2FiscalPrinter(channel, serviceOptions, options);
-            var rawDeviceInfoCacheKey = $"zfp.{channel.Descriptor}.{DriverName}";
+            var credentialFingerprint = channel.CredentialFingerprint;
+            var rawDeviceInfoCacheKey = string.IsNullOrEmpty(credentialFingerprint)
+                ? $"zfp.{channel.Descriptor}.{DriverName}"
+                : $"zfp.{channel.Descriptor}#{credentialFingerprint}.{DriverName}";
             lock (channel)
             {
                 var rawDeviceInfo = Cache.Get(rawDeviceInfoCacheKey);
                 if (rawDeviceInfo == null)
                 {
-                    (rawDeviceInfo, _) = fiscalPrinter.GetRawDeviceInfo();
-                    Log.Information($"RawDeviceInfo({channel.Descriptor}): {rawDeviceInfo}");
+                    var (deviceInfo, deviceStatus) = fiscalPrinter.GetRawDeviceInfo();
+                    Log.Information($"RawDeviceInfo({channel.Descriptor}): {deviceInfo}");
+                    if (!deviceStatus.Ok)
+                    {
+                        throw new InvalidOperationException(DescribeDeviceStatus(deviceStatus));
+                    }
+
+                    rawDeviceInfo = deviceInfo;
                     Cache.Store(rawDeviceInfoCacheKey, rawDeviceInfo, TimeSpan.FromSeconds(30));
                 }
                 fiscalPrinter.Info = ParseDeviceInfo(rawDeviceInfo, autoDetect);
@@ -40,6 +50,17 @@ namespace ErpNet.FP.Core.Drivers.BgTremol
             }
         }
 
+        private static string DescribeDeviceStatus(DeviceStatus deviceStatus)
+        {
+            var messages = string.Join(
+                "; ",
+                deviceStatus.Messages
+                    .Where(message => !string.IsNullOrEmpty(message.Text))
+                    .Select(message => string.IsNullOrEmpty(message.Code)
+                        ? message.Text
+                        : $"{message.Code}: {message.Text}"));
+            return string.IsNullOrEmpty(messages) ? "Device did not return valid device info." : messages;
+        }
         protected DeviceInfo ParseDeviceInfo(string rawDeviceInfo, bool autoDetect)
         {
             // Example: 1;784;04-02-2019 08:00;TREMOL M20; Ver. 1.01 TRA20 C.S. 2541;ZK126720;50163145

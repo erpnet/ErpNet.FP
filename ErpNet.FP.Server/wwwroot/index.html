@@ -76,7 +76,7 @@
                     <ul>
                         <li><small>For tcp:// replace <b>&lt;ip-address&gt;</b> and <b>&lt;port&gt;</b> with the device's ip address and port, i.e. bg.dt.x.isl.tcp://<b>192.168.1.55</b>:<b>9001</b></small></li>
                         <li><small>For com:// replace <b>&lt;com-port&gt;</b> with the device's com port, i.e. bg.dt.x.isl.com://<b>COM5</b> on Windows, or bg.dt.x.isl.com://<b>/dev/ttyS0</b> on Linux</small></li>
-                        <li><small>For password-protected TREMOL ZFP TCP, append <b>:&lt;password&gt;</b> after the port in the Uri (bg.zk.zfp.tcp or bg.zk.v2.zfp.tcp). A missing or empty suffix means no password. Anything after the port of a TCP Uri is masked as &lt;password&gt; in logs and API.</small></li>
+                        <li><small>For password-protected TREMOL ZFP TCP append <b>?password=&lt;value&gt;</b> to the Uri (bg.zk.zfp.tcp or bg.zk.v2.zfp.tcp), e.g. <b>192.168.10.100:8000?password=1234</b>. A missing or empty port means 9100; a missing or empty password means no password. The password is masked as &lt;password&gt; in logs and API.</small></li>
                     </ul>
                 </div>
             </div>

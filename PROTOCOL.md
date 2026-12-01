@@ -60,7 +60,7 @@ When a printer is detected, the http server saves something, called printer Uri.
 
 The printer Uri is currently used only internally in the http server. Still, it is exposed as part of the device info. In the future, there might be methods to use the printers through their Uri.
 
-Manually configured password-protected TREMOL ZFP printers over TCP use `bg.zk.zfp.tcp://<host>:<port>:<password>` or `bg.zk.v2.zfp.tcp://<host>:<port>:<password>`. The password suffix is optional; a missing or empty suffix means no password. For every TCP device Uri, everything after the port is treated as a secret: it is stored in the configuration file, but it is never returned by the API and never written to logs or diagnostics - it is always replaced with `<password>`. Only the TREMOL ZFP drivers send it to the device.
+Manually configured password-protected TREMOL ZFP printers over TCP use the optional `password` query parameter (`bg.zk.zfp.tcp` or `bg.zk.v2.zfp.tcp`), for example `bg.zk.zfp.tcp://192.168.10.100:8000?password=1234` or `bg.zk.v2.zfp.tcp://192.168.10.100?password=1234`. A missing or empty port means the default port (9100) and a missing or empty password means no password; the value is percent-encoded. The password is stored in the configuration file, but it is never returned by the API and never written to logs or diagnostics - it is replaced with `<password>`. Only the TREMOL ZFP drivers send it to the device.
 
 ---
 

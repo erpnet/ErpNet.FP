@@ -8,6 +8,7 @@
     using System.Threading;
     using System.Threading.Tasks;
     using ErpNet.FP.Core.Configuration;
+    using ErpNet.FP.Core.Transports;
     using Serilog;
 
     public interface IServiceController
@@ -52,6 +53,7 @@
         private Task? consumer;
         private readonly object taskSyncLock = new object();
         private readonly object consumerSyncLock = new object();
+        private readonly ConcurrentQueue<Action> channelRetirementQueue = new ConcurrentQueue<Action>();
         protected volatile bool isReady = false;
 
         protected ServiceOptions configOptions = new ServiceOptions();
@@ -194,9 +196,10 @@
                                         PrintersInfo.Add(printerSetting.Key, printer.DeviceInfo);
                                         Printers.Add(printerSetting.Key, printer);
                                     }
-                                    catch
+                                    catch (Exception ex)
                                     {
-                                        Log.Information($"{logString}, failed");
+                                        var failure = global::ErpNet.FP.Core.Provider.Provider.DescribeDeviceError(printerSetting.Value.Uri, ex);
+                                        Log.Information($"{logString}, failed: {failure}");
                                         // Do not add this printer, it fails to connect.
                                     }
                                 }
@@ -331,17 +334,30 @@
 
         public void ConsumeTaskQueue()
         {
-            // Run all tasks from the TaskQueue
-            while (TaskQueue.TryDequeue(out var taskId))
+            // Print jobs first; deferred channel retirements run after the already queued jobs.
+            while (true)
             {
-                if (string.IsNullOrEmpty(taskId))
-                    continue;
-
-                // Resolve printJob by taskId
-                if (Tasks.TryGetValue(taskId, out var printJob))
+                if (TaskQueue.TryDequeue(out var taskId))
                 {
-                    printJob?.Run();
+                    if (string.IsNullOrEmpty(taskId))
+                    {
+                        continue;
+                    }
+
+                    if (Tasks.TryGetValue(taskId, out var printJob))
+                    {
+                        printJob?.Run();
+                    }
+                    continue;
                 }
+
+                if (channelRetirementQueue.TryDequeue(out var retireChannel))
+                {
+                    retireChannel();
+                    continue;
+                }
+
+                break;
             }
         }
 
@@ -412,11 +428,34 @@
             Log.Information($"Found {printerID}: {printer.DeviceInfo.Uri}");
         }
 
+        private static bool IsValidDeviceUri(string deviceUri)
+        {
+            var schemeSeparator = deviceUri.IndexOf("://", StringComparison.Ordinal);
+            if (schemeSeparator < 0)
+            {
+                return false;
+            }
+
+            if (!TcpDeviceUri.IsTcpScheme(deviceUri.Substring(0, schemeSeparator)))
+            {
+                // Other transports validate their own address format.
+                return true;
+            }
+
+            return TcpDeviceUri.TryParse(deviceUri, out _, out _, out _, out _, out _, out _);
+        }
+
+        private void ScheduleChannelRetirement(string deviceUri)
+        {
+            channelRetirementQueue.Enqueue(() => Provider.InvalidateChannel(deviceUri));
+            EnsureConsumer();
+        }
         public bool ConfigurePrinter(PrinterConfigWithId printerConfigWithId)
         {
             if (String.IsNullOrEmpty(printerConfigWithId.Id)
                 || String.IsNullOrEmpty(printerConfigWithId.Uri)
-                || global::ErpNet.FP.Core.Provider.Provider.IsMaskedDeviceUri(printerConfigWithId.Uri))
+                || global::ErpNet.FP.Core.Provider.Provider.IsMaskedDeviceUri(printerConfigWithId.Uri)
+                || !IsValidDeviceUri(printerConfigWithId.Uri))
             {
                 return false;
             }
@@ -432,7 +471,8 @@
         {
             if (String.IsNullOrEmpty(existingId)
                 || String.IsNullOrEmpty(printerConfigWithId.Id)
-                || String.IsNullOrEmpty(printerConfigWithId.Uri))
+                || String.IsNullOrEmpty(printerConfigWithId.Uri)
+                || !IsValidDeviceUri(printerConfigWithId.Uri))
             {
                 return false;
             }
@@ -462,11 +502,22 @@
                 }
 
                 WriteOptions();
-                if (!global::ErpNet.FP.Core.Provider.Provider.HasSameDeviceConnection(previousUri, uriToStore)
-                    && !ConfiguredPrinters.Values.Any(config =>
-                        global::ErpNet.FP.Core.Provider.Provider.HasSameDeviceConnection(config.Uri, previousUri)))
+                var otherPrinterUris = ConfiguredPrinters
+                    .Where(config => !string.Equals(config.Key, printerConfigWithId.Id, StringComparison.Ordinal))
+                    .Select(config => config.Value.Uri)
+                    .ToList();
+                var connectionSharedWithOthers = otherPrinterUris
+                    .Any(uri => TcpDeviceUri.HasSameConnection(uri, previousUri));
+                if (TcpDeviceUri.NeedsChannelRetirement(previousUri, uriToStore, otherPrinterUris))
                 {
-                    Provider.InvalidateTremolZfpTcpChannel(previousUri);
+                    ScheduleChannelRetirement(previousUri);
+                }
+                else if (!connectionSharedWithOthers
+                    && !TcpDeviceUri.HasSameSecret(previousUri, uriToStore))
+                {
+                    // The connection stays the same but the password changed: close the channel
+                    // now, so the device releases the session before the next detection.
+                    Provider.InvalidateChannel(previousUri);
                 }
                 return true;
             }
@@ -489,7 +540,7 @@
                 if (!ConfiguredPrinters.Values.Any(config =>
                     global::ErpNet.FP.Core.Provider.Provider.HasSameDeviceConnection(config.Uri, deletedConfig.Uri)))
                 {
-                    Provider.InvalidateTremolZfpTcpChannel(deletedConfig.Uri);
+                    ScheduleChannelRetirement(deletedConfig.Uri);
                 }
                 return true;
             }

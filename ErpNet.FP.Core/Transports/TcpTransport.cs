@@ -16,84 +16,120 @@
 
         protected readonly int DefaultPort = 9100;
 
-        private readonly IDictionary<(string Address, string? Password), TcpTransport.Channel?> openedChannels =
-            new Dictionary<(string Address, string? Password), TcpTransport.Channel?>();
-        private readonly IDictionary<(string Address, string? Password), TcpTransport.Channel?> openedTremolChannels =
-            new Dictionary<(string Address, string? Password), TcpTransport.Channel?>();
+        private readonly IDictionary<string, TcpTransport.Channel?> openedChannels =
+            new Dictionary<string, TcpTransport.Channel?>();
 
         public override IChannel OpenChannel(string address)
         {
-            return OpenChannel(address, null, openedChannels);
+            return OpenChannelWithPassword(address, null);
         }
 
-        internal IChannel OpenTremolChannel(string address, string? connectionPassword)
+        protected IChannel OpenChannelWithPassword(string address, string? connectionPassword)
         {
-            return OpenChannel(address, connectionPassword, openedTremolChannels);
-        }
-
-        internal void InvalidateTremolChannel(string address, string? connectionPassword)
-        {
-            var channelKey = (address, connectionPassword);
-            if (openedTremolChannels.TryGetValue(channelKey, out Channel? channel))
+            var channelKey = NormalizeAddress(address);
+            lock (openedChannels)
             {
-                openedTremolChannels.Remove(channelKey);
-                if (channel != null)
+                if (openedChannels.TryGetValue(channelKey, out Channel? channel))
                 {
-                    try
+                    if (channel == null)
                     {
-                        channel.Close();
+                        throw new TimeoutException("disabled due to timeout");
                     }
-                    catch (Exception ex)
-                    {
-                        Log.Error($"Cannot close TREMOL TCP channel {address}: {ex.GetType().Name}");
-                    }
-                }
-            }
-        }
 
-        private IChannel OpenChannel(
-            string address,
-            string? connectionPassword,
-            IDictionary<(string Address, string? Password), TcpTransport.Channel?> channelCache)
-        {
-            var channelKey = (address, connectionPassword);
-            if (channelCache.TryGetValue(channelKey, out Channel? channel))
-            {
-                if (channel == null)
-                {
-                    throw new TimeoutException("disabled due to timeout");
+                    // Keep the cached channel, but re-authenticate it: the next write reconnects.
+                    channel.Reauthenticate(connectionPassword);
+                    return channel;
                 }
-                return channel;
-            }
-            else
-            {
+
                 try
                 {
-                    var (hostName, port) = ParseAddress(address);
+                    var (hostName, port) = ParseAddress(channelKey);
                     channel = new Channel(hostName, port, connectionPassword);
-                    channelCache.Add(channelKey, channel);
+                    openedChannels.Add(channelKey, channel);
                     return channel;
                 }
                 catch (TimeoutException)
                 {
-                    channelCache.Add(channelKey, null);
+                    openedChannels.Add(channelKey, null);
                     throw;
                 }
             }
         }
 
+        public override void InvalidateChannel(string deviceUri)
+        {
+            if (!TcpDeviceUri.TryGetAddress(deviceUri, out var address))
+            {
+                return;
+            }
+
+            try
+            {
+                InvalidateAddress(address);
+            }
+            catch (Exception ex)
+            {
+                // Invalidation is best effort and must never mask the original error.
+                Log.Error($"Cannot invalidate TCP channel: {ex.GetType().Name}");
+            }
+        }
+
+        protected void InvalidateAddress(string address)
+        {
+            var channelKey = NormalizeAddress(address);
+            Channel? channel;
+            lock (openedChannels)
+            {
+                if (!openedChannels.TryGetValue(channelKey, out channel))
+                {
+                    return;
+                }
+
+                openedChannels.Remove(channelKey);
+            }
+
+            CloseChannel(channelKey, channel);
+        }
+
+        private static void CloseChannel(string channelKey, Channel? channel)
+        {
+            if (channel == null)
+            {
+                return;
+            }
+
+            try
+            {
+                channel.Close();
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"Cannot close TCP channel {channelKey}: {ex.GetType().Name}");
+            }
+        }
         public override void Drop(IChannel channel)
         {
             ((Channel)channel).Close();
         }
 
+        protected string NormalizeAddress(string address)
+        {
+            var querySeparator = address.IndexOf('?');
+            var hostAndPort = querySeparator >= 0 ? address.Substring(0, querySeparator) : address;
+            var (hostName, port) = ParseAddress(hostAndPort);
+            return $"{hostName}:{port}";
+        }
+
         protected (string, int) ParseAddress(string address)
         {
             var parts = address.Split(':');
-            if (parts.Length == 1) return (address, DefaultPort);
             var hostName = parts[0];
-            var port = parts.Length > 1 ? int.Parse(parts[1]) : DefaultPort;
-            return (hostName, port);
+            if (parts.Length < 2 || string.IsNullOrEmpty(parts[1]))
+            {
+                return (hostName, DefaultPort);
+            }
+
+            return (hostName, int.Parse(parts[1]));
         }
 
         public class Channel : IChannel
@@ -103,9 +139,23 @@
 
             private string HostName { get; }
             private int Port { get; }
-            private string? ConnectionPassword { get; }
+            private string? ConnectionPassword { get; set; }
 
             public string Descriptor => $"{HostName}:{Port}";
+
+            public string? CredentialFingerprint => TcpDeviceUri.FingerprintSecret(ConnectionPassword);
+
+            internal void Reauthenticate(string? connectionPassword)
+            {
+                if (string.Equals(ConnectionPassword, connectionPassword, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                ConnectionPassword = connectionPassword;
+                Close();
+            }
+
 
             public Channel(string hostName, int port)
                 : this(hostName, port, null)

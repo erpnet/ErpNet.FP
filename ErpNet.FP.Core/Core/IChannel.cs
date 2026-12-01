@@ -19,5 +19,11 @@
         /// <param name="data">The data to write.</param>
         void Write(Byte[] data);
         string Descriptor { get; }
+
+        /// <summary>
+        /// Gets an optional fingerprint of the credentials used to authenticate the channel.
+        /// It never contains the secret and is only used to scope cached device information.
+        /// </summary>
+        string? CredentialFingerprint => null;
     }
 }

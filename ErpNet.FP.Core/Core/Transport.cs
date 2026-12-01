@@ -33,6 +33,12 @@
         public abstract IChannel OpenChannel(string address);
 
         /// <summary>
+        /// Invalidates the cached channel for the specified device Uri, if the transport keeps channels.
+        /// </summary>
+        public virtual void InvalidateChannel(string deviceUri)
+        {
+        }
+        /// <summary>
         /// Drops a channel. If it is needed, then also closes it. 
         /// </summary>
         /// <param name="channel">The channel.</param>
