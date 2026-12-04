@@ -58,9 +58,9 @@
                             <option>bg.dt.p.isl.com://&lt;com-port&gt;</option>
                             <option>bg.dt.c.isl.tcp://&lt;ip-address&gt;:&lt;port&gt;</option>
                             <option>bg.dt.c.isl.com://&lt;com-port&gt;</option>
-                            <option>bg.zk.zfp.tcp://&lt;ip-address&gt;:&lt;port&gt;</option>
+                            <option>bg.zk.zfp.tcp://&lt;ip-address&gt;:8000</option>
                             <option>bg.zk.zfp.com://&lt;com-port&gt;</option>
-                            <option>bg.zk.v2.zfp.tcp://&lt;ip-address&gt;:&lt;port&gt;</option>
+                            <option>bg.zk.v2.zfp.tcp://&lt;ip-address&gt;:8000</option>
                             <option>bg.zk.v2.zfp.com://&lt;com-port&gt;</option>
                             <option>bg.ed.isl.tcp://&lt;ip-address&gt;:&lt;port&gt;</option>
                             <option>bg.ed.isl.com://&lt;com-port&gt;</option>
@@ -76,6 +76,7 @@
                     <ul>
                         <li><small>For tcp:// replace <b>&lt;ip-address&gt;</b> and <b>&lt;port&gt;</b> with the device's ip address and port, i.e. bg.dt.x.isl.tcp://<b>192.168.1.55</b>:<b>9001</b></small></li>
                         <li><small>For com:// replace <b>&lt;com-port&gt;</b> with the device's com port, i.e. bg.dt.x.isl.com://<b>COM5</b> on Windows, or bg.dt.x.isl.com://<b>/dev/ttyS0</b> on Linux</small></li>
+                        <li><small>For password-protected TREMOL ZFP TCP append <b>?password=&lt;value&gt;</b> to the Uri (bg.zk.zfp.tcp or bg.zk.v2.zfp.tcp), e.g. <b>192.168.10.100:8000?password=1234</b>. Both schemes use fixed port 8000 (omit the port or write :8000); any other explicit port is invalid. A missing or empty password means no password. The password is masked as &lt;password&gt; in logs and API.</small></li>
                     </ul>
                 </div>
             </div>
@@ -118,7 +119,7 @@
     <div id="ToastArea"></div>
 
     <script src="index.js"></script>
-    <script src="app.js?ver=F1C6C0E7E2DFCBAC4031C32F62775A25C9932BE11A5BCB84784C10CDE4CA715F"></script>
+    <script src="app.js?ver=D54F86DF75A2E1DDCC5E741366095D8F3556576A34D3F897DEE6D32324AECC46"></script>
 </body>
 
 </html>

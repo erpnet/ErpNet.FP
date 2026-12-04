@@ -9,6 +9,7 @@ namespace ErpNet.FP.Core.Provider
     using System.Threading.Tasks;
     using ErpNet.FP.Core.Configuration;
     using ErpNet.FP.Core.Drivers;
+    using ErpNet.FP.Core.Transports;
     using Serilog;
     using static ErpNet.FP.Core.Transports.ComTransport;
 
@@ -21,6 +22,7 @@ namespace ErpNet.FP.Core.Provider
         {
             this.ServiceOptions = serviceOptions;
         }
+
         /// <summary>
         /// Adds the specified protocol to the provider.
         /// A protocol consists of a printer driver and a transport.
@@ -109,7 +111,6 @@ namespace ErpNet.FP.Core.Provider
             return printer;
         }
 
-
         /// <summary>
         /// Returns the available fiscal printers.
         /// </summary>
@@ -125,6 +126,7 @@ namespace ErpNet.FP.Core.Provider
                 {
                     transportDrivers[transport] = new List<FiscalPrinterDriver>();
                 }
+
                 transportDrivers[transport].Add(driver);
             }
 
@@ -140,6 +142,7 @@ namespace ErpNet.FP.Core.Provider
                         Log.Information($"Port {address} is excluded from probing.");
                         continue;
                     }
+
                     try
                     {
                         var channel = transport.OpenChannel(address);
@@ -168,11 +171,81 @@ namespace ErpNet.FP.Core.Provider
             {
                 Log.Error($"Probing error: {ex.Message}");
             }
+
             return fp;
         }
 
         private static readonly Regex uriPattern = new Regex(
             @"^(?<protocol>.+)://(?<address>.+)$");
+
+        public static bool IsMaskedDeviceUri(string? deviceUri) => TcpDeviceUri.IsMasked(deviceUri);
+
+        public static bool HasDeviceUriSecret(string? deviceUri) => TcpDeviceUri.HasSecret(deviceUri);
+
+        public static bool MightContainDeviceUri(string? text)
+        {
+            return text != null && text.IndexOf("://", StringComparison.Ordinal) >= 0;
+        }
+
+        public static bool MightContainDeviceUriSecret(string? text) => TcpDeviceUri.MightContainSecret(text);
+
+        public static string? RedactDeviceUri(string? deviceUri) => TcpDeviceUri.Redact(deviceUri);
+
+        public static string RedactDeviceUrisInText(string? text) => TcpDeviceUri.RedactInText(text);
+
+        internal bool TryValidateDeviceUri(string? deviceUri)
+        {
+            if (!TryGetRegisteredProtocol(deviceUri, out _, out var protocol))
+            {
+                return false;
+            }
+
+            return protocol.transport is not TcpTransport tcp
+                || tcp.TryParseDeviceUri(deviceUri!, out _);
+        }
+
+        internal bool TryRestoreDeviceUriSecret(
+            string existingDeviceUri,
+            string requestedDeviceUri,
+            out string deviceUriToStore)
+        {
+            deviceUriToStore = requestedDeviceUri;
+            if (!TryGetRegisteredProtocol(requestedDeviceUri, out var requestedScheme, out var requestedProtocol))
+            {
+                return false;
+            }
+
+            if (requestedProtocol.transport is not TcpTransport requestedTcp)
+            {
+                return true;
+            }
+
+            if (!requestedTcp.TryParseDeviceUri(requestedDeviceUri, out var requestedParsed))
+            {
+                return false;
+            }
+
+            if (!requestedParsed.IsMaskedPassword)
+            {
+                return true;
+            }
+
+            if (!TryGetTcpParsed(existingDeviceUri, out var existingScheme, out _, out var existingParsed)
+                || !string.Equals(requestedScheme, existingScheme, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(
+                    requestedParsed.Endpoint.Key,
+                    existingParsed.Endpoint.Key,
+                    StringComparison.OrdinalIgnoreCase)
+                || !existingParsed.PasswordSupplied
+                || string.IsNullOrEmpty(existingParsed.Password)
+                || existingParsed.IsMaskedPassword)
+            {
+                return false;
+            }
+
+            deviceUriToStore = requestedParsed.RestorePassword(existingParsed.Password);
+            return true;
+        }
 
         /// <summary>
         /// <para>
@@ -195,40 +268,131 @@ namespace ErpNet.FP.Core.Provider
         {
             var match = uriPattern.Match(deviceUri);
             if (!match.Success)
-                throw new FormatException(
-                    $"'{deviceUri}' is not recognized as valid device URI (protocol://address)");
+            {
+                throw new FormatException($"'{deviceUri}' is not recognized as valid device URI (protocol://address)");
+            }
 
-            var protocol = match.Groups["protocol"].Value;
+            var protocolName = match.Groups["protocol"].Value;
             var address = match.Groups["address"].Value;
-
-            FiscalPrinterDriver driver;
-            Transport transport;
-            try
+            if (!protocols.TryGetValue(protocolName, out var protocol))
             {
-                (driver, transport) = protocols[protocol];
-            }
-            catch
-            {
-                throw new InvalidOperationException($"Unknown protocol '{protocol}'.");
+                throw new InvalidOperationException($"Unknown protocol '{protocolName}'.");
             }
 
-            var channel = transport.OpenChannel(address);
-            var uri = string.Format($"{driver.DriverName}.{transport.TransportName}://{channel.Descriptor}");
+            var driver = protocol.driver;
+            var transport = protocol.transport;
+            var uriForLog = RedactDeviceUri(deviceUri) ?? TcpDeviceUri.RedactedPlaceholder;
+            IChannel? channel = null;
+
             try
             {
-                var p = driver.Connect(channel, serviceOptions, autoDetect, options);
-                p.DeviceInfo.Uri = uri;
-                return p;
+                if (transport is TcpTransport tcpTransport)
+                {
+                    if (!tcpTransport.TryParseDeviceUri(deviceUri, out var parsedDeviceUri)
+                        || parsedDeviceUri.IsMaskedPassword)
+                    {
+                        throw new FormatException("Invalid TCP device URI.");
+                    }
+
+                    // Detection starts a fresh TCP session with the current configuration password.
+                    tcpTransport.CloseEndpoint(parsedDeviceUri.Endpoint);
+                    channel = tcpTransport.OpenChannel(parsedDeviceUri);
+                }
+                else
+                {
+                    channel = transport.OpenChannel(address);
+                }
+
+                var uri = $"{driver.DriverName}.{transport.TransportName}://{channel.Descriptor}";
+                var printer = driver.Connect(channel, serviceOptions, autoDetect, options);
+                printer.DeviceInfo.Uri = uri;
+                return printer;
             }
             catch (Exception ex)
             {
-                Log.Error($"Cannot connect to {uri}: {ex.Message}");
+                if (transport is TcpTransport && channel != null)
+                {
+                    try
+                    {
+                        transport.Drop(channel);
+                    }
+                    catch (Exception cleanupException)
+                    {
+                        Log.Error($"Cannot drop failed TCP channel: {cleanupException.GetType().Name}");
+                    }
+                }
+
+                Log.Error($"Cannot connect to {uriForLog}: {DescribeDeviceError(deviceUri, ex)}");
                 throw;
             }
         }
 
+        internal string DescribeDeviceError(string deviceUri, Exception exception)
+        {
+            var message = exception.Message;
+            if (MightContainDeviceUriSecret(deviceUri))
+            {
+                if (!TryGetTcpParsed(deviceUri, out _, out _, out var parsedDeviceUri))
+                {
+                    message = "The device URI contains invalid credential syntax.";
+                }
+                else if (!parsedDeviceUri.IsMaskedPassword
+                    && !string.IsNullOrEmpty(parsedDeviceUri.Password))
+                {
+                    message = message.Replace(
+                        parsedDeviceUri.Password,
+                        TcpDeviceUri.SecretMask,
+                        StringComparison.Ordinal);
+                }
+            }
+
+            return $"{exception.GetType().Name}: {TcpDeviceUri.RedactInText(message)}";
+        }
+
+        private bool TryGetTcpParsed(
+            string? deviceUri,
+            out string protocolName,
+            out TcpTransport tcp,
+            out ParsedTcpDeviceUri parsedDeviceUri)
+        {
+            protocolName = string.Empty;
+            tcp = null!;
+            parsedDeviceUri = null!;
+            if (!TryGetRegisteredProtocol(deviceUri, out protocolName, out var protocol)
+                || protocol.transport is not TcpTransport tcpTransport
+                || !tcpTransport.TryParseDeviceUri(deviceUri!, out parsedDeviceUri))
+            {
+                return false;
+            }
+
+            tcp = tcpTransport;
+            return true;
+        }
+
+        private bool TryGetRegisteredProtocol(
+            string? deviceUri,
+            out string protocolName,
+            out (FiscalPrinterDriver driver, Transport transport) protocol)
+        {
+            protocolName = string.Empty;
+            protocol = default;
+            if (string.IsNullOrEmpty(deviceUri))
+            {
+                return false;
+            }
+
+            var match = uriPattern.Match(deviceUri);
+            if (!match.Success)
+            {
+                return false;
+            }
+
+            protocolName = match.Groups["protocol"].Value;
+            return protocols.TryGetValue(protocolName, out protocol);
+        }
+
         private readonly Dictionary<string, (FiscalPrinterDriver driver, Transport transport)> protocols =
-            new Dictionary<string, (FiscalPrinterDriver driver, Transport transport)>();
+            new Dictionary<string, (FiscalPrinterDriver driver, Transport transport)>(StringComparer.OrdinalIgnoreCase);
 
         public ServiceOptions ServiceOptions { get; }
     }

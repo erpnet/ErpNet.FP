@@ -1,9 +1,37 @@
-﻿namespace ErpNet.FP.Core.Transports
+﻿#nullable enable
+namespace ErpNet.FP.Core.Transports
 {
     using System;
     using System.Collections.Generic;
     using System.Net.Sockets;
+    using System.Security.Cryptography;
+    using System.Text;
     using Serilog;
+
+    internal sealed class ParsedTcpDeviceUri
+    {
+        public ParsedTcpDeviceUri(string scheme, string authority, TcpEndpoint endpoint, string? password, bool passwordSupplied)
+        {
+            Scheme = scheme;
+            Authority = authority;
+            Endpoint = endpoint;
+            Password = password;
+            PasswordSupplied = passwordSupplied;
+        }
+
+        public string Scheme { get; }
+        public string Authority { get; }
+        public TcpEndpoint Endpoint { get; }
+        public string? Password { get; }
+        public bool PasswordSupplied { get; }
+        public bool IsMaskedPassword => PasswordSupplied && string.Equals(Password, TcpDeviceUri.SecretMask, StringComparison.Ordinal);
+        public string? ConnectionPassword => PasswordSupplied && !string.IsNullOrEmpty(Password) && !IsMaskedPassword ? Password : null;
+
+        public string RestorePassword(string password)
+        {
+            return $"{Scheme}://{Authority}?password={Uri.EscapeDataString(password)}";
+        }
+    }
 
     /// <summary>
     /// TCP/IP transport.
@@ -14,99 +42,167 @@
         public override string TransportName => "tcp";
 
         protected readonly int DefaultPort = 9100;
+        private readonly Dictionary<string, Channel> openedChannels =
+            new Dictionary<string, Channel>(StringComparer.OrdinalIgnoreCase);
 
-        private readonly IDictionary<string, TcpTransport.Channel?> openedChannels =
-            new Dictionary<string, TcpTransport.Channel?>();
-
-        public override IChannel OpenChannel(string address)
+        private protected virtual bool TryParseTcpDeviceUri(string deviceUri, out ParsedTcpDeviceUri parsedDeviceUri)
         {
-            if (openedChannels.TryGetValue(address, out Channel? channel))
+            parsedDeviceUri = null!;
+            if (!TcpEndpoint.TrySplitDeviceUri(
+                    deviceUri,
+                    out var scheme,
+                    out var authority,
+                    out _,
+                    out var querySupplied)
+                || !TcpDeviceUri.IsTcpScheme(scheme)
+                || querySupplied
+                || !TcpEndpoint.TryParse(authority, DefaultPort, null, out var endpoint))
             {
-                if (channel == null)
-                {
-                    throw new TimeoutException("disabled due to timeout");
-                }
-                return channel;
+                return false;
             }
-            else
+
+            parsedDeviceUri = new ParsedTcpDeviceUri(scheme, authority, endpoint, null, false);
+            return true;
+        }
+
+        private protected virtual bool TryParseEndpointAddress(string address, out TcpEndpoint endpoint)
+        {
+            return TcpEndpoint.TryParse(address, DefaultPort, null, out endpoint);
+        }
+
+        internal bool TryParseDeviceUri(string deviceUri, out ParsedTcpDeviceUri parsedDeviceUri)
+        {
+            return TryParseTcpDeviceUri(deviceUri, out parsedDeviceUri);
+        }
+
+        internal IChannel OpenChannel(ParsedTcpDeviceUri parsedDeviceUri)
+        {
+            return OpenEndpoint(parsedDeviceUri.Endpoint, parsedDeviceUri.ConnectionPassword);
+        }
+
+        internal void CloseEndpoint(TcpEndpoint endpoint)
+        {
+            Channel? channel;
+            lock (openedChannels)
+            {
+                if (!openedChannels.TryGetValue(endpoint.Key, out channel))
+                {
+                    return;
+                }
+
+                openedChannels.Remove(endpoint.Key);
+            }
+
+            if (channel != null)
             {
                 try
                 {
-                    var (hostName, port) = ParseAddress(address);
-                    channel = new Channel(hostName, port);
-                    openedChannels.Add(address, channel);
-                    return channel;
+                    channel.Close();
                 }
-                catch (TimeoutException)
+                catch (Exception ex)
                 {
-                    openedChannels.Add(address, null);
-                    throw;
+                    Log.Error($"Cannot close TCP channel {endpoint.Address}: {ex.GetType().Name}");
                 }
+            }
+        }
+
+        public override IChannel OpenChannel(string address)
+        {
+            if (!TryParseEndpointAddress(address, out var endpoint))
+            {
+                throw new FormatException("Invalid TCP address.");
+            }
+
+            return OpenEndpoint(endpoint, null);
+        }
+
+        private IChannel OpenEndpoint(TcpEndpoint endpoint, string? connectionPassword)
+        {
+            lock (openedChannels)
+            {
+                if (openedChannels.TryGetValue(endpoint.Key, out var current))
+                {
+                    if (current.IsOpen)
+                    {
+                        return current;
+                    }
+
+                    openedChannels.Remove(endpoint.Key);
+                    current.Close();
+                }
+
+                var channel = new Channel(endpoint, connectionPassword);
+                openedChannels.Add(endpoint.Key, channel);
+                return channel;
             }
         }
 
         public override void Drop(IChannel channel)
         {
-            ((Channel)channel).Close();
+            if (channel is Channel tcpChannel)
+            {
+                CloseEndpoint(tcpChannel.Endpoint);
+            }
         }
 
-        protected (string, int) ParseAddress(string address)
-        {
-            var parts = address.Split(':');
-            if (parts.Length == 1) return (address, DefaultPort);
-            var hostName = parts[0];
-            var port = parts.Length > 1 ? int.Parse(parts[1]) : DefaultPort;
-            return (hostName, port);
-        }
 
         public class Channel : IChannel
         {
-            private TcpClient tcpClient;
-            private NetworkStream netStream;
+            private readonly string? connectionPassword;
+            private TcpClient? tcpClient;
+            private NetworkStream? netStream;
 
-            private string HostName { get; }
-            private int Port { get; }
-
-            public string Descriptor => $"{HostName}:{Port}";
-
-            public Channel(string hostName, int port)
+            internal Channel(TcpEndpoint endpoint, string? connectionPassword)
             {
-                HostName = hostName;
-                Port = port;
+                Endpoint = endpoint;
+                this.connectionPassword = connectionPassword;
                 tcpClient = new TcpClient();
                 netStream = ConnectAndGetStream();
             }
 
+            internal TcpEndpoint Endpoint { get; }
+            internal bool IsOpen => tcpClient != null && tcpClient.Connected;
+            public string Descriptor => Endpoint.Address;
+
             protected NetworkStream ConnectAndGetStream()
             {
-                var task = tcpClient.ConnectAsync(HostName, Port);
-                if (task.Wait(Math.Max(200, tcpClient.ReceiveTimeout)))
+                var client = tcpClient!;
+                var task = client.ConnectAsync(Endpoint.HostName, Endpoint.Port);
+                if (!task.Wait(Math.Max(200, client.ReceiveTimeout)))
                 {
-                    return tcpClient.GetStream();
+                    var errorMessage = $"Timeout occured while connecting to {Endpoint.HostName}:{Endpoint.Port}";
+                    Log.Error(errorMessage);
+                    throw new TimeoutException(errorMessage);
                 }
-                var errorMessage = $"Timeout occured while connecting to {HostName}:{Port}";
-                Log.Error(errorMessage);
-                throw new TimeoutException(errorMessage);
+
+                var stream = client.GetStream();
+                if (connectionPassword != null)
+                {
+                    var passwordBytes = Encoding.UTF8.GetBytes(connectionPassword);
+                    var authenticationBytes = new byte[passwordBytes.Length + 1];
+                    try
+                    {
+                        Array.Copy(passwordBytes, authenticationBytes, passwordBytes.Length);
+                        authenticationBytes[authenticationBytes.Length - 1] = 0x0A;
+                        stream.Write(authenticationBytes, 0, authenticationBytes.Length);
+                    }
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(passwordBytes);
+                        CryptographicOperations.ZeroMemory(authenticationBytes);
+                    }
+                }
+
+                return stream;
             }
 
-            public void Dispose()
-            {
-                Close();
-            }
-
-            public void Close()
-            {
-                tcpClient.Close();
-                // Closing the tcpClient instance does not close the network stream.
-                netStream.Close();
-            }
-
-            /// <summary>
-            /// Reads data from the tcp connection.
-            /// </summary>
-            /// <returns>The data which was read.</returns>
             public byte[] Read()
             {
+                if (tcpClient == null || netStream == null)
+                {
+                    throw new ObjectDisposedException(nameof(Channel));
+                }
+
                 var buffer = new byte[tcpClient.ReceiveBufferSize];
                 var task = netStream.ReadAsync(buffer, 0, buffer.Length);
                 if (task.Wait(netStream.ReadTimeout))
@@ -115,66 +211,80 @@
                     Array.Copy(buffer, result, task.Result);
                     return result;
                 }
-                var errorMessage = $"Timeout occured while reading from tcp connection {HostName}:{Port}";
+
+                var errorMessage = $"Timeout occured while reading from tcp connection {Endpoint.HostName}:{Endpoint.Port}";
                 Log.Error(errorMessage);
                 throw new TimeoutException(errorMessage);
             }
 
             private void Reconnect()
             {
-                try
-                {
-                    Close();
-                }
-                finally
-                {
-                    // Closing TcpClient disposes instance
-                    tcpClient = new TcpClient();
-                    netStream = ConnectAndGetStream();
-                }
+                Close();
+                tcpClient = new TcpClient();
+                netStream = ConnectAndGetStream();
             }
 
-            /// <summary>
-            /// Writes the specified data to the tcp connection.
-            /// </summary>
-            /// <param name="data">The data to write.</param>
             public void Write(byte[] data)
             {
-                if (!tcpClient.Connected)
+                if (tcpClient == null || !tcpClient.Connected)
                 {
                     try
                     {
                         Reconnect();
-                    } 
+                    }
                     catch (Exception inner)
                     {
-                        var errorMessage = $"Cannot reconnect to {HostName}:{Port}";
+                        var errorMessage = $"Cannot reconnect to {Endpoint.HostName}:{Endpoint.Port}";
                         Log.Error(errorMessage);
                         throw new TimeoutException(errorMessage, inner);
                     }
                 }
+
                 var bytesToWrite = data.Length;
                 while (bytesToWrite > 0)
                 {
-                    var writeSize = Math.Min(bytesToWrite, tcpClient.SendBufferSize);
-                    var task = netStream.WriteAsync(
-                        data,
-                        data.Length - bytesToWrite,
-                        writeSize
-                    );
+                    var writeSize = Math.Min(bytesToWrite, tcpClient!.SendBufferSize);
+                    var task = netStream!.WriteAsync(data, data.Length - bytesToWrite, writeSize);
                     if (task.Wait(netStream.WriteTimeout))
                     {
                         bytesToWrite -= writeSize;
                     }
                     else
                     {
-                        var errorMessage = $"Timeout occured while writing to tcp connection {HostName}:{Port}";
+                        var errorMessage = $"Timeout occured while writing to tcp connection {Endpoint.HostName}:{Endpoint.Port}";
                         Log.Error(errorMessage);
                         throw new TimeoutException(errorMessage);
                     }
                 }
             }
-        }
 
+            public void Close()
+            {
+                var client = tcpClient;
+                var stream = netStream;
+                tcpClient = null;
+                netStream = null;
+
+                try
+                {
+                    client?.Close();
+                }
+                finally
+                {
+                    try
+                    {
+                        stream?.Close();
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            public void Dispose()
+            {
+                Close();
+            }
+        }
     }
 }

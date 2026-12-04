@@ -41,6 +41,7 @@
         int DetectionTimeout { get; set; }
 
         bool ConfigurePrinter(PrinterConfigWithId printerConfigWithId);
+        bool UpdateConfiguredPrinter(string existingId, PrinterConfigWithId printerConfigWithId);
 
         bool DeletePrinter(PrinterConfigWithId printerConfigWithId);
     }
@@ -179,7 +180,10 @@
                             Log.Information("Detecting configured printers...");
                             foreach (var printerSetting in configOptions.Printers)
                             {
-                                string logString = $"Trying {printerSetting.Key}: {printerSetting.Value.Uri}";
+                                var uriForLog = global::ErpNet.FP.Core.Provider.Provider.RedactDeviceUri(printerSetting.Value.Uri);
+                                string logString = uriForLog == null
+                                    ? $"Trying {printerSetting.Key}: device URI (address omitted)"
+                                    : $"Trying {printerSetting.Key}: {uriForLog}";
                                 var uri = printerSetting.Value.Uri;
                                 if (uri.Length > 0)
                                 {
@@ -190,9 +194,10 @@
                                         PrintersInfo.Add(printerSetting.Key, printer.DeviceInfo);
                                         Printers.Add(printerSetting.Key, printer);
                                     }
-                                    catch
+                                    catch (Exception ex)
                                     {
-                                        Log.Information($"{logString}, failed");
+                                        var failure = Provider.DescribeDeviceError(printerSetting.Value.Uri, ex);
+                                        Log.Information($"{logString}, failed: {failure}");
                                         // Do not add this printer, it fails to connect.
                                     }
                                 }
@@ -331,7 +336,9 @@
             while (TaskQueue.TryDequeue(out var taskId))
             {
                 if (string.IsNullOrEmpty(taskId))
+                {
                     continue;
+                }
 
                 // Resolve printJob by taskId
                 if (Tasks.TryGetValue(taskId, out var printJob))
@@ -340,7 +347,6 @@
                 }
             }
         }
-
         public string Enqueue(PrintJob printJob)
         {
             // CASE: Clearing Expired Tasks
@@ -410,10 +416,14 @@
 
         public bool ConfigurePrinter(PrinterConfigWithId printerConfigWithId)
         {
-            if (String.IsNullOrEmpty(printerConfigWithId.Id) || String.IsNullOrEmpty(printerConfigWithId.Uri))
+            if (String.IsNullOrEmpty(printerConfigWithId.Id)
+                || String.IsNullOrEmpty(printerConfigWithId.Uri)
+                || global::ErpNet.FP.Core.Provider.Provider.IsMaskedDeviceUri(printerConfigWithId.Uri)
+                || !Provider.TryValidateDeviceUri(printerConfigWithId.Uri))
             {
                 return false;
             }
+
             lock (taskSyncLock)
             {
                 ConfiguredPrinters.Add(printerConfigWithId.Id, printerConfigWithId);
@@ -422,18 +432,57 @@
             }
         }
 
+        public bool UpdateConfiguredPrinter(string existingId, PrinterConfigWithId printerConfigWithId)
+        {
+            if (String.IsNullOrEmpty(existingId)
+                || String.IsNullOrEmpty(printerConfigWithId.Id)
+                || String.IsNullOrEmpty(printerConfigWithId.Uri)
+                || !Provider.TryValidateDeviceUri(printerConfigWithId.Uri))
+            {
+                return false;
+            }
+
+            lock (taskSyncLock)
+            {
+                if (!ConfiguredPrinters.TryGetValue(existingId, out var existingConfig)
+                    || (existingId != printerConfigWithId.Id && ConfiguredPrinters.ContainsKey(printerConfigWithId.Id))
+                    || !Provider.TryRestoreDeviceUriSecret(
+                        existingConfig.Uri,
+                        printerConfigWithId.Uri,
+                        out var uriToStore))
+                {
+                    return false;
+                }
+
+                var updatedConfig = new PrinterConfig { Uri = uriToStore };
+                if (existingId == printerConfigWithId.Id)
+                {
+                    ConfiguredPrinters[existingId] = updatedConfig;
+                }
+                else
+                {
+                    ConfiguredPrinters.Remove(existingId);
+                    ConfiguredPrinters.Add(printerConfigWithId.Id, updatedConfig);
+                }
+
+                WriteOptions();
+                return true;
+            }
+        }
         public bool DeletePrinter(PrinterConfigWithId printerConfigWithId)
         {
             if (String.IsNullOrEmpty(printerConfigWithId.Id))
             {
                 return false;
             }
+
             lock (taskSyncLock)
             {
                 if (!ConfiguredPrinters.Remove(printerConfigWithId.Id))
                 {
                     return false;
                 }
+
                 WriteOptions();
                 return true;
             }

@@ -251,6 +251,8 @@ When a printer is detected, the http server saves something, called printer Uri.
 - bg.sis.json.http://192.168.1.77:5063
 - etc.
 
+For manual configuration of a password-protected TREMOL ZFP TCP printer append the optional `password` query parameter, for example `bg.zk.zfp.tcp://192.168.10.100:8000?password=1234` or `bg.zk.v2.zfp.tcp://192.168.10.100?password=1234`. Both TREMOL ZFP TCP schemes use fixed port 8000. Omit the port or specify :8000; any other explicit port is rejected. A missing or empty password means no password; the value is percent-encoded (`Uri.EscapeDataString`). The password is masked as `<password>` in API responses and logs, and the TREMOL ZFP transport sends it to the device.
+
 The printer Uri is currently used only internally in the http server. Still, it is exposed as part of the device info. In the future, there might be methods to use the printers through their Uri.
 
 # Supported devices and operating systems
