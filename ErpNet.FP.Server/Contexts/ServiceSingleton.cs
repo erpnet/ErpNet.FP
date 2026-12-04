@@ -38,6 +38,7 @@
             // Transports
             var comTransport = new ComTransport();
             var tcpTransport = new TcpTransport();
+            var tremolTcpTransport = new BgTremolZfpTcpTransport();
             var httpSisJsonTransport = new BgSisJsonHttpTransport();
 
             // Drivers
@@ -74,9 +75,9 @@
                 .Register(islIcp, tcpTransport)
                 // Zfp Frame
                 .Register(tremolZfp, comTransport)
-                .Register(tremolZfp, tcpTransport)
+                .Register(tremolZfp, tremolTcpTransport)
                 .Register(tremolV2Zfp, comTransport)
-                .Register(tremolV2Zfp, tcpTransport)
+                .Register(tremolV2Zfp, tremolTcpTransport)
                 // SIS Fiscal Module (JSON-RPC over HTTP)
                 .Register(bgSisJson, httpSisJsonTransport);
         }

@@ -96,7 +96,7 @@ E.g., the Printers section options have priority over the auto-detected printers
 
 ## Printers Sub-section
 Each element in this section contains information about a single printer:
-* **Uri** - contains the Uri of the configured printer.
+* **Uri** - contains the Uri of the configured printer. Password-protected TREMOL ZFP printers over TCP append `?password=<value>` (`bg.zk.zfp.tcp` or `bg.zk.v2.zfp.tcp`; missing or empty port means 8000, and only explicit port 8000 is accepted; the value is percent-encoded). The password is kept in this file, but masked as `<password>` in API responses and logs.
 
 Network devices (which cannot be auto-detected) are configured here with their full Uri, e.g. `"bn025335": { "Uri": "bg.sis.json.http://192.168.10.147:5063" }`.
 
